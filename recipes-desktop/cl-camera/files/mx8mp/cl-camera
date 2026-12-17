@@ -11,6 +11,10 @@ camera_stop() {
 }
 
 camera_start() {
+    if [[ ${#SELECTED_CAMERAS[@]} -eq 2 && ${MODE} != stream ]]; then
+        echo "Dual-camera mode supports MODE=stream only." >&2
+        return 2
+    fi
     if [ -d /sys/class/video4linux/${CAMERA} ];then
         SRC="v4l2src device=/dev/${CAMERA}"
         export TEXT=$( cat /proc/device-tree/product-name; cat <<< " "${CAMERA} )
@@ -21,13 +25,58 @@ camera_start() {
         OVERP="color=0 valignment=center halignment=left font-desc=Sans,48"
     fi
 
-    camera_start_${MODE}
+    camera_start_${MODE} || return
 
     PID=$!
     echo ${PID} > ${PID_FILE}
 }
 
+camera_start_dual_stream() {
+    local canvas_width canvas_height second_x second_y
+    case "${layout}" in
+        side-by-side|horizontal)
+            canvas_width=1920; canvas_height=540
+            second_x=960; second_y=0
+            printf 'Left: %s; right: %s\n' "${SELECTED_CAMERAS[0]}" "${SELECTED_CAMERAS[1]}"
+            ;;
+        top-bottom|vertical|one-above-another)
+            canvas_width=960; canvas_height=1080
+            second_x=0; second_y=540
+            printf 'Top: %s; bottom: %s\n' "${SELECTED_CAMERAS[0]}" "${SELECTED_CAMERAS[1]}"
+            ;;
+        *)
+            echo "Unknown layout: ${layout}. Use side-by-side or top-bottom." >&2
+            return 2
+            ;;
+    esac
+    local -a command=(
+        gst-launch-1.0 -e --no-position
+        imxcompositor_g2d name=mix background=4278190080
+        sink_0::xpos=0 sink_0::ypos=0
+        sink_0::width=960 sink_0::height=540
+        "sink_1::xpos=${second_x}" "sink_1::ypos=${second_y}"
+        sink_1::width=960 sink_1::height=540
+        '!' "video/x-raw,width=${canvas_width},height=${canvas_height},format=BGRA"
+        '!' waylandsink fullscreen=true force-aspect-ratio=true sync=false
+        v4l2src "device=/dev/${SELECTED_CAMERAS[0]}" do-timestamp=true
+        '!' "video/x-raw,width=1280,height=720,format=${FORMAT}"
+        '!' queue max-size-buffers=4 max-size-bytes=0 max-size-time=0 leaky=downstream
+        '!' mix.sink_0
+        v4l2src "device=/dev/${SELECTED_CAMERAS[1]}" do-timestamp=true
+        '!' "video/x-raw,width=1280,height=720,format=${FORMAT}"
+        '!' queue max-size-buffers=4 max-size-bytes=0 max-size-time=0 leaky=downstream
+        '!' mix.sink_1
+    )
+    printf '%q ' "${command[@]}" > /tmp/camera_start_stream.cmd
+    printf '\n' >> /tmp/camera_start_stream.cmd
+    "${command[@]}" &
+}
+
 camera_start_stream() {
+    if [[ ${#SELECTED_CAMERAS[@]} -eq 2 ]]; then
+        camera_start_dual_stream
+        return
+    fi
     SINK="waylandsink window-width=1280 window-height=720"
     SINK="autovideosink"
     GST_COMMAND="${GST} ${SRC} ! "video/x-raw,width=1280,height=720,format=${FORMAT}" ! clockoverlay ! textoverlay text=\"${TEXT}\" ! ${SINK}"
@@ -44,23 +93,57 @@ camera_start_image() {
 }
 
 camera_get() {
-    local _CAMERA=( $(for f in /dev/video*;do [[ $(v4l2-ctl --info --device ${f} | awk '($0 ~ /VIV/ || $0 ~ /mxc-isi/ ) && ($0=$NF)') ]] && echo $(basename ${f}) ; done; cat <<< " fakecamera") )
-cat << eof
-Available sensors and commands:
-------------------------------
-eof
-    for c in ${!_CAMERA[@]};do
-    [[ ${c} -eq ${sensor} ]] && default="*" || default=""
-cat << eom
-	$c ${_CAMERA[$c]}; sensor=$c cl-camera ${default}
-eom
+    # Discover capture nodes by driver/card information, not video numbering.
+    local -a cameras=()
+    local f c index default
+    for f in /dev/video*; do
+        [[ -c ${f} ]] || continue
+        if v4l2-ctl --info --device "${f}" 2>/dev/null |
+                awk '/VIV|mxc-isi/ { found=1 } END { exit !found }'; then
+            cameras+=("${f##*/}")
+        fi
     done
-    export CAMERA=${_CAMERA[${sensor}]}
+    cameras+=(fakecamera)
+    echo "Available sensors and commands:"
+    echo "------------------------------"
+    for c in "${!cameras[@]}"; do
+        default=""
+        [[ ,${sensor}, == *,${c},* ]] && default="*"
+        printf '\t%s %s; sensor=%s cl-camera %s\n' "${c}" "${cameras[c]}" "${c}" "${default}"
+    done
+    if (( ${#cameras[@]} > 2 )); then
+        echo "Side by side: sensor=0,1 layout=side-by-side cl-camera (first index is left)."
+        echo "Top/bottom:   sensor=0,1 layout=top-bottom cl-camera (first index is top)."
+    fi
+
+    if [[ ! ${sensor} =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))?$ ]]; then
+        echo "Use one sensor index or two comma-separated indices, e.g. sensor=0,1." >&2
+        return 2
+    fi
+    local -a indices
+    IFS=, read -r -a indices <<< "${sensor}"
+    SELECTED_CAMERAS=()
+    for index in "${indices[@]}"; do
+        if (( index >= ${#cameras[@]} )); then
+            echo "Sensor index out of range: ${index}" >&2
+            return 2
+        fi
+        SELECTED_CAMERAS+=("${cameras[index]}")
+    done
+    if [[ ${#indices[@]} -eq 2 ]]; then
+        if [[ ${indices[0]} == "${indices[1]}" ||
+              ${SELECTED_CAMERAS[0]} == fakecamera ||
+              ${SELECTED_CAMERAS[1]} == fakecamera ]]; then
+            echo "Dual-camera preview requires two different physical sensors." >&2
+            return 2
+        fi
+    fi
+    export CAMERA=${SELECTED_CAMERAS[0]}
 }
 
 camera_main() {
     camera_stop
-    camera_get
+    camera_get || return
     CAMERA=${CAMERA} MODE=${MODE} camera_start
 }
 
@@ -68,6 +151,10 @@ MODE=${MODE:-stream}
 [[ ${MODE} = 'stream' ]] || MODE=image
 FORMAT=${FORMAT:-NV12}
 sensor=${sensor:-0}
+layout=${layout:-side-by-side}
+# Also allow launch over SSH into the running local Wayland session.
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0}
 GST="gst-launch-1.0 --no-position"
 
 camera_main
