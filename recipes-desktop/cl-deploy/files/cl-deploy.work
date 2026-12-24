@@ -140,14 +140,14 @@ for _src in /sys/class/block/${sys_src}*/partition;do
     # Take the destination partition iformation
     # set the sync flags accordingly
     eval $(blkid --output export ${_dst})
-    [[ ${TYPE} = "vfat" ]] && rsync_opt=" --no-owner --no-perms --no-g" || rsync_opt=" "
+    [[ ${TYPE} = "vfat" ]] && rsync_opt=" --no-owner --no-group --no-perms --no-acls --no-xattrs" || rsync_opt=" "
 
     mount ${_dst} ${mdst}
     TARGET=$(findmnt ${_src} --output TARGET --noheadings || true)
     [[ -n ${TARGET} ]] && mount -B ${TARGET} ${msrc} || mount ${_src} ${msrc}
 
     prompt="[ ${_src} => ${_dst} ]"
-    ${RSYNC_COMMAND} ${rsync_opt} ${msrc}/* ${mdst} || rsync_error ${msrc} ${mdst}
+    ${RSYNC_COMMAND} ${rsync_opt} "${msrc}/" "${mdst}/" || rsync_error ${msrc} ${mdst}
 
     umount ${msrc}
     umount ${mdst}

@@ -6,7 +6,7 @@ LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://COPYING;md5=4a0e2a2916052068a420bbc50873f515"
 MAINTAINER = "CompuLab <compulab@compulab.com>"
 
-PR = "r4"
+PR = "r5"
 
 SRC_URI = " \
 	file://backup.sh  \

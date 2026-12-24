@@ -5,7 +5,11 @@ file=${1}
 part=${2:-2}
 pdev=$( stat --format=%n ${DST}*${part} )
 eval $(blkid ${pdev} | awk -F":" '($0=$2)')
-sed -i "s/\(^UUID\)=.*/\1=${UUID}/g;s/\(^PARTUUID\).*$/\1=${PARTUUID}/g" ${file}
+sed -i -E \
+    -e "s/^UUID=.*/UUID=${UUID}/" \
+    -e "s/^PARTUUID=.*/PARTUUID=${PARTUUID}/" \
+    -e "s/^(search\\.fs_uuid[[:space:]]+)[^[:space:]]+/\\1${UUID}/" \
+    "${file}"
 }
 
 declare -A rootmntarr=( [rw]="errors=remount-ro,noatime,rw" [ro]="ro" )
@@ -86,8 +90,9 @@ eof
 function part23_mod_ext() {
 part23_mod ${1}/etc/fstab ${part}
 [[ ! -f ${1}/boot/EFI/BOOT/grub.cfg ]] || part1_mod ${1}/boot/EFI/BOOT/grub.cfg ${part}
+[[ ! -f ${1}/boot/grub/grub.cfg ]] || part1_mod ${1}/boot/grub/grub.cfg ${part}
 
-ischroot || return 0
+command -v ischroot >/dev/null && ischroot || return 0
 
 [[ ${ROOTMODE} = "ro" ]] && IMAGE_ROOTFS=${1} read_only_rootfs_hook || IMAGE_ROOTFS=${1} read_mostly_rootfs_hook
 
